@@ -20,7 +20,7 @@ from memory_bank.db import MemoryDB
 SETTINGS_PATH = Path("~/.claude/settings.json").expanduser()
 
 STOP_HOOK_COMMAND = (
-    "memory-bank ingest claude-code"
+    "nice -n 15 memory-bank ingest claude-code"
     " >> ~/.memory-bank/ingest.log 2>&1 &"
 )
 
@@ -35,13 +35,13 @@ START_CONTEXT_COMMAND = (
 # command from containing STOP_HOOK_MARKER ("...claude-code >>"), so the Stop
 # and PreCompact hooks remain independently installable.
 PRECOMPACT_HOOK_COMMAND = (
-    "( memory-bank ingest claude-code )"
+    "( nice -n 15 memory-bank ingest claude-code )"
     " >> ~/.memory-bank/ingest.log 2>&1 &"
     "  # precompact"
 )
 
 DISTILL_HOOK_COMMAND = (
-    "memory-bank distill --since 3h"
+    "nice -n 15 memory-bank distill --since 3h"
     " >> ~/.memory-bank/ingest.log 2>&1 &"
 )
 

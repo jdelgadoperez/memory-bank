@@ -67,6 +67,7 @@ memory-bank stats
 | `ANTHROPIC_API_KEY` | — | Required for the search agent script |
 | `MEMORY_BANK_RECALL` | — | Set to `0` to temporarily disable the recall (UserPromptSubmit) hook |
 | `QDRANT_URL` | — | Override the Qdrant server URL (e.g. `http://localhost:6333`). Skips Docker auto-start. |
+| `MEMORY_BANK_ALLOW_EMBEDDED` | — | Allow embedded Qdrant for collections >20k points |
 
 ## Auto-ingest via hooks
 
@@ -96,6 +97,8 @@ The **SessionStart hook** searches the DB for relevant past work related to the 
 The **PreCompact hook** runs `memory-bank ingest claude-code` before context compaction, ensuring the full transcript is captured in the vector DB before Claude Code prunes it.
 
 The **Recall hook** (UserPromptSubmit) searches your history before each prompt and injects relevant past context into Claude's conversation via stdout. Only errors are written to `~/.memory-bank/ingest.log` (stderr redirect); the hook's stdout is passed through to Claude unmodified. Disable temporarily with `MEMORY_BANK_RECALL=0`.
+
+Ingest and distill acquire a file lock (`~/.memory-bank/ingest.lock`) to prevent overlapping runs. If a hook fires while another ingest is running, it queues the source and exits; the lock holder drains the queue before releasing.
 
 ### Hook combinations (`--on`)
 
@@ -136,7 +139,7 @@ The repo includes a project-level `.mcp.json` that Claude Code and Claude Deskto
 ## CLI reference
 
 ```
-memory-bank ingest claude-code [--path PATH]
+memory-bank ingest claude-code [--path PATH] [--full]
 memory-bank ingest claude-desktop --path PATH
 memory-bank ingest chatgpt --path PATH
 memory-bank ingest all
@@ -180,6 +183,8 @@ memory-bank hooks status
 
 memory-bank update [--dir DIR]
 ```
+
+By default, `ingest claude-code` only processes files that changed since the last successful ingest. Pass `--full` to ignore the incremental state and do a full rescan.
 
 ## Compacting old history (`distill --replace-raw`)
 
