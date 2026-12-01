@@ -237,7 +237,7 @@ def _run_ingest_body(
                 ingestor, router, result, full=full, db_path=db_path
             )
         else:
-            result = _run_message_ingest(ingestor, router, result)
+            result = _run_message_ingest(ingestor, router, result, db_path=db_path)
         _report_route_and_purge(router)
     finally:
         router.close()
@@ -271,11 +271,25 @@ def _run_message_ingest(
     ingestor,
     router: IngestRouter,
     result: IngestResult,
+    db_path: Path | None = None,
 ) -> IngestResult:
     from .categorizer import categorize
-    from .db import DatabaseLockedError
+    from .db import (
+        DatabaseLockedError,
+        EmbeddedTooLargeError,
+        ServerUnreachableError,
+        check_ingest_preflight,
+    )
+    from .ingest_state import IngestState
 
     source = ingestor.source_name
+    state = IngestState()
+    state.load()
+    try:
+        check_ingest_preflight(db_path, state)
+    except (ServerUnreachableError, EmbeddedTooLargeError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise SystemExit(1) from exc
 
     try:
         with Progress(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -459,3 +460,27 @@ def test_full_option_is_passed_to_run_ingest(tmp_path: Path) -> None:
     assert default_result.exit_code == 0 and full_result.exit_code == 0
     assert run_ingest.call_args_list[0].kwargs["full"] is False
     assert run_ingest.call_args_list[1].kwargs["full"] is True
+
+
+def test_same_size_rewrite_is_fully_reprocessed(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    state = IngestState(state_path)
+    session_file = tmp_path / "a.jsonl"
+    original_line = make_line("user", "one", "t1")
+    session_file.write_text(original_line)
+    committed_size = commit_current(state, session_file)
+    state.save()
+
+    rewritten_line = make_line("user", "two", "t1")
+    assert len(rewritten_line) == len(original_line)
+    session_file.write_text(rewritten_line)
+    committed_mtime = state._files[str(session_file)]["mtime"]
+    stat = session_file.stat()
+    if stat.st_mtime == committed_mtime:
+        os.utime(session_file, (stat.st_atime, committed_mtime + 1))
+    assert session_file.stat().st_size == committed_size
+
+    should_process, offset = reload_state(state_path).needs_ingest(session_file)
+
+    assert should_process
+    assert offset == 0

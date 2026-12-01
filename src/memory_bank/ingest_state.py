@@ -82,6 +82,10 @@ class IngestState:
             return True, 0
         if stat.st_mtime == entry["mtime"] and stat.st_size == entry["size"]:
             return False, 0
+        if stat.st_size == saved_offset:
+            # Rewritten in place with the same length: nothing was appended, so
+            # resuming at the saved offset would skip the new content entirely.
+            return True, 0
         return True, saved_offset
 
     def commit_file(

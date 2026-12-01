@@ -202,3 +202,35 @@ def test_cli_updates_point_count_after_successful_ingest(
     reloaded.load()
     assert result.inserted > 0
     assert reloaded.get_point_count() == prior_count + result.inserted
+
+
+class _StubMessageIngestor:
+    source_name = "stub-source"
+
+    def validate(self) -> list[str]:
+        return []
+
+    def iter_messages(self):
+        return iter(())
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ServerUnreachableError("http://localhost:9999"), EmbeddedTooLargeError(ABOVE_THRESHOLD, 1)],
+)
+def test_message_ingest_exits_with_status_one_on_preflight_error(
+    isolated_ingest: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    preflight = MagicMock(side_effect=error)
+    monkeypatch.setattr("memory_bank.db.check_ingest_preflight", preflight)
+    router = MagicMock()
+    with patch("memory_bank.router.resolve_router", return_value=router), pytest.raises(
+        SystemExit
+    ) as exc_info:
+        _run_ingest_body(_StubMessageIngestor(), db_path=tmp_path / "db")
+    assert exc_info.value.code == 1
+    preflight.assert_called_once()
+    router.upsert.assert_not_called()
