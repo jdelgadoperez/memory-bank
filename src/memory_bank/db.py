@@ -13,7 +13,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Generator, Iterable, Iterator
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -27,6 +27,9 @@ from qdrant_client.models import (
 )
 
 from .schema import ChatMessage
+
+if TYPE_CHECKING:
+    from .ingest_state import IngestState
 
 COLLECTION = "chat_history"
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"   # fast, 384-dim, runs locally via fastembed
@@ -171,6 +174,72 @@ def _resolve_qdrant_url(storage_path: Path) -> str | None:
         )
 
     return None  # embedded fallback
+
+
+class ServerUnreachableError(Exception):
+    """Raised when QDRANT_URL is explicitly set but the server does not respond."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        super().__init__(
+            f"Qdrant server at {url} is unreachable. "
+            "Set QDRANT_URL to a reachable server or unset it for embedded mode."
+        )
+
+
+class EmbeddedTooLargeError(Exception):
+    """Raised when embedded mode would load a very large collection into RAM."""
+
+    def __init__(self, count: int, threshold: int) -> None:
+        self.count = count
+        self.threshold = threshold
+        super().__init__(
+            f"Collection has {count:,} points (>{threshold:,}). "
+            "Embedded mode would load it all into RAM. "
+            "Start a Qdrant server or set MEMORY_BANK_ALLOW_EMBEDDED=1 to proceed."
+        )
+
+
+def _embedded_point_count(db_path: Path) -> int | None:
+    """Count points via SQLite without loading the collection; None if unreadable."""
+    import sqlite3
+
+    try:
+        with EmbeddedReader(db_path) as reader:
+            return reader.count()
+    except DatabaseLockedError:
+        return None
+    except (FileNotFoundError, sqlite3.OperationalError):
+        return 0
+
+
+def check_ingest_preflight(db_path: Path | None, state: IngestState) -> None:
+    """Fail fast before an ingest if it cannot reach a sensible backend.
+
+    Only ingest calls this: search, recall and MCP go through
+    ``_resolve_qdrant_url`` and must keep their silent embedded fallback.
+    """
+    explicit_url = os.environ.get("QDRANT_URL")
+    if explicit_url:
+        if not _ping_qdrant(explicit_url):
+            raise ServerUnreachableError(explicit_url)
+        return
+
+    if _ping_qdrant() or _docker_daemon_running():
+        return
+
+    if os.environ.get("MEMORY_BANK_ALLOW_EMBEDDED", "").strip().lower() in {"1", "true", "yes"}:
+        return
+
+    count = state.get_point_count()
+    if count == 0:
+        embedded_count = _embedded_point_count(db_path or get_db_path())
+        if embedded_count is None:
+            return
+        count = embedded_count
+
+    if count > LARGE_COLLECTION_THRESHOLD:
+        raise EmbeddedTooLargeError(count, LARGE_COLLECTION_THRESHOLD)
 
 
 def ensure_collection(client: QdrantClient, *, server: bool) -> None:

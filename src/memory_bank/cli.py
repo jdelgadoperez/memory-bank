@@ -233,7 +233,9 @@ def _run_ingest_body(
     router = LazyRouter(db_path=db_path)
     try:
         if hasattr(ingestor, "iter_files"):
-            result = _run_incremental_ingest(ingestor, router, result, full=full)
+            result = _run_incremental_ingest(
+                ingestor, router, result, full=full, db_path=db_path
+            )
         else:
             result = _run_message_ingest(ingestor, router, result)
         _report_route_and_purge(router)
@@ -336,12 +338,18 @@ def _run_incremental_ingest(
     router: IngestRouter,
     result: IngestResult,
     full: bool = False,
+    db_path: Path | None = None,
 ) -> IngestResult:
     """Ingest only new or appended files, tracked via IngestState."""
     from pathlib import Path as FilePath
 
     from .categorizer import categorize
-    from .db import DatabaseLockedError
+    from .db import (
+        DatabaseLockedError,
+        EmbeddedTooLargeError,
+        ServerUnreachableError,
+        check_ingest_preflight,
+    )
     from .ingest_state import HASH_EMBED_SOURCE_PREFIX, IngestState
 
     source = ingestor.source_name
@@ -358,6 +366,12 @@ def _run_incremental_ingest(
         console.print("[dim]0 files changed, nothing to ingest[/dim]")
         state.save()
         return result
+
+    try:
+        check_ingest_preflight(db_path, state)
+    except (ServerUnreachableError, EmbeddedTooLargeError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise SystemExit(1) from exc
 
     pending_commits: list[tuple[FilePath, float, int, int]] = []
     files_since_save = 0
@@ -435,6 +449,7 @@ def _run_incremental_ingest(
                 if len(batch) >= BATCH_SIZE or len(pending_commits) >= STATE_SAVE_INTERVAL:
                     flush(progress, task)
             flush(progress, task)
+        state.set_point_count(state.get_point_count() + result.inserted)
     except DatabaseLockedError:
         _write_pending_marker(source)
         console.print(
