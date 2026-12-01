@@ -95,6 +95,7 @@ if TYPE_CHECKING:
 
 console = Console()
 BATCH_SIZE = 256
+STATE_SAVE_INTERVAL = 50
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
 ROLE_STYLES = {
@@ -247,6 +248,9 @@ def _run_ingest_body(
         "first run downloads the embedding model (~25 MB)[/dim]"
     )
 
+    if hasattr(ingestor, "iter_files"):
+        return _run_incremental_ingest(ingestor, router, result, full=full)
+
     try:
         with Progress(
             SpinnerColumn(),
@@ -302,6 +306,137 @@ def _run_ingest_body(
         f"[dim]{result.skipped} duplicates skipped[/dim]"
     )
 
+    return result
+
+
+def _router_identity(router) -> str:
+    """Identify the backing store so state is invalidated when it changes."""
+    database = getattr(router, "_db", None)
+    if database is None:
+        return ""
+    return f"{database.mode}:{database._url or database.path}"
+
+
+def _run_incremental_ingest(
+    ingestor,
+    router,
+    result: IngestResult,
+    full: bool = False,
+) -> IngestResult:
+    """Ingest only new or appended files, tracked via IngestState."""
+    from pathlib import Path as FilePath
+
+    from .categorizer import categorize
+    from .db import DatabaseLockedError
+    from .ingest_state import HASH_EMBED_SOURCE_PREFIX, IngestState
+
+    source = ingestor.source_name
+    state = IngestState()
+    state.load()
+    identity = _router_identity(router)
+    if identity:
+        state.set_db_identity(identity)
+
+    files_to_process: list[tuple[FilePath, int, bool, str, str]] = []
+    for path, is_subagent, agent_type, parent_session_id in ingestor.iter_files():
+        should_process, offset = (True, 0) if full else state.needs_ingest(path)
+        if should_process:
+            files_to_process.append((path, offset, is_subagent, agent_type, parent_session_id))
+
+    if not files_to_process:
+        console.print("[dim]0 files changed, nothing to ingest[/dim]")
+        state.save()
+        router.close()
+        return result
+
+    # Only a direct DB tells us how vectors were embedded; via the UI server we
+    # cannot confirm that, so progress is not recorded.
+    can_commit = hasattr(router, "_db")
+    pending_commits: list[tuple[FilePath, float, int, int]] = []
+    files_since_save = 0
+    batch: list = []
+
+    def flush(progress, task) -> None:
+        nonlocal batch, pending_commits, files_since_save
+        used_hash_embeddings = False
+        for start in range(0, len(batch), BATCH_SIZE):
+            inserted, skipped = router.upsert(batch[start : start + BATCH_SIZE])
+            result.inserted += inserted
+            result.skipped += skipped
+            embed_source = getattr(getattr(router, "_db", None), "_embed_source", "")
+            if embed_source.startswith(HASH_EMBED_SOURCE_PREFIX):
+                used_hash_embeddings = True
+        batch = []
+        progress.update(task, ins=result.inserted, skp=result.skipped)
+        if can_commit:
+            embed_source = HASH_EMBED_SOURCE_PREFIX if used_hash_embeddings else "committed"
+            for path, mtime, size, end_offset in pending_commits:
+                state.commit_file(path, mtime, size, end_offset, embed_source)
+                files_since_save += 1
+        pending_commits = []
+        if files_since_save >= STATE_SAVE_INTERVAL:
+            state.save()
+            files_since_save = 0
+
+    try:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold magenta]{task.description}[/bold magenta]"),
+            TextColumn("[dim]·[/dim]"),
+            TextColumn("{task.completed:>6} messages"),
+            TextColumn("[dim]({task.fields[ins]} new, {task.fields[skp]} skipped)[/dim]"),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+            task = progress.add_task(
+                f"Ingesting [cyan]{source}[/cyan] ({len(files_to_process)} files)",
+                total=None,
+                ins=0,
+                skp=0,
+            )
+            for path, offset, is_subagent, agent_type, parent_session_id in files_to_process:
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                messages, end_offset = ingestor.parse_file(
+                    path,
+                    offset=offset,
+                    is_subagent=is_subagent,
+                    agent_type=agent_type,
+                    parent_session_id=parent_session_id,
+                )
+                for message in messages:
+                    result.total_found += 1
+                    if message.role == "assistant" and "category" not in message.metadata:
+                        category = categorize(message.content)
+                        if category:
+                            message.metadata["category"] = category
+                    batch.append(message)
+                    progress.advance(task)
+                pending_commits.append((path, stat.st_mtime, stat.st_size, end_offset))
+                if len(batch) >= BATCH_SIZE or len(pending_commits) >= STATE_SAVE_INTERVAL:
+                    flush(progress, task)
+            flush(progress, task)
+    except DatabaseLockedError:
+        _write_pending_marker(source)
+        console.print(
+            f"[yellow]DB is locked. Ingest for {source} queued — "
+            f"will run on next invocation.[/yellow]"
+        )
+        return result
+    finally:
+        state.save()
+
+    router.close()
+
+    console.print(
+        f"[bold green]✓[/bold green] [cyan]{source}[/cyan]: "
+        f"found [bold]{result.total_found}[/bold] messages, "
+        f"[cyan]{result.inserted}[/cyan] inserted, "
+        f"[dim]{result.skipped} duplicates skipped[/dim]"
+    )
     return result
 
 

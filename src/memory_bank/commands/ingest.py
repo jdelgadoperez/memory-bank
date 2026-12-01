@@ -37,7 +37,13 @@ def ingest():
     metavar="DIR",
     help="Override the Qdrant DB storage path. Env: [dim]MEMORY_BANK_DB[/dim].",
 )
-def ingest_claude_code(path, db):
+@click.option(
+    "--full",
+    is_flag=True,
+    default=False,
+    help="Ignore incremental state and do a full rescan.",
+)
+def ingest_claude_code(path, db, full):
     """Ingest all Claude Code sessions from [dim]~/.claude/projects/[/dim].
 
     Reads every [dim].jsonl[/dim] conversation file, embeds each message locally using
@@ -52,7 +58,7 @@ def ingest_claude_code(path, db):
     from memory_bank.ingestors.claude_code import ClaudeCodeIngestor
 
     ingestor = ClaudeCodeIngestor(claude_dir=Path(path) if path else None)
-    _run_ingest(ingestor, db_path=Path(db) if db else None)
+    _run_ingest(ingestor, db_path=Path(db) if db else None, full=full)
 
 
 @ingest.command("claude-desktop", context_settings=CONTEXT_SETTINGS)

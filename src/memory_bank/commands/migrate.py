@@ -216,6 +216,13 @@ def migrate(target, db, url, batch_size, pause, dry_run):
             f"Destination has fewer points ({dst_after}) than were copied ({copied})."
         )
 
+    from memory_bank.ingest_state import IngestState
+
+    state = IngestState()
+    state.load()
+    state.clear()
+    state.save()
+
     if target == "server":
         console.print(
             "[dim]Qdrant is now building its search index in the background; CPU "

@@ -58,7 +58,8 @@ class ClaudeCodeIngestor(BaseIngestor):
             return [f"Claude projects directory not found: {self.claude_dir}"]
         return []
 
-    def iter_messages(self) -> Iterator[ChatMessage]:
+    def iter_files(self) -> Iterator[tuple[Path, bool, str, str]]:
+        """Yield (path, is_subagent, agent_type, parent_session_id) without parsing content."""
         for jsonl_path in sorted(self.claude_dir.rglob("*.jsonl")):
             is_subagent = "subagents" in jsonl_path.parts
             agent_type = ""
@@ -76,6 +77,10 @@ class ClaudeCodeIngestor(BaseIngestor):
                 # Parent session is the directory name containing subagents/
                 parent_session_id = jsonl_path.parts[-3] if len(jsonl_path.parts) >= 3 else ""
 
+            yield jsonl_path, is_subagent, agent_type, parent_session_id
+
+    def iter_messages(self) -> Iterator[ChatMessage]:
+        for jsonl_path, is_subagent, agent_type, parent_session_id in self.iter_files():
             yield from self._parse_file(
                 jsonl_path,
                 is_subagent=is_subagent,
@@ -90,6 +95,28 @@ class ClaudeCodeIngestor(BaseIngestor):
         agent_type: str = "",
         parent_session_id: str = "",
     ) -> Iterator[ChatMessage]:
+        messages, _ = self.parse_file(
+            path,
+            is_subagent=is_subagent,
+            agent_type=agent_type,
+            parent_session_id=parent_session_id,
+        )
+        yield from messages
+
+    def parse_file(
+        self,
+        path: Path,
+        *,
+        offset: int = 0,
+        is_subagent: bool = False,
+        agent_type: str = "",
+        parent_session_id: str = "",
+    ) -> tuple[list[ChatMessage], int]:
+        """Parse messages from ``offset``; return them with the offset after the last complete line.
+
+        A trailing line without a newline terminator may still be mid-write, so it is
+        left unread and the returned offset stops before it.
+        """
         # Derive project name from the encoded directory path
         if is_subagent:
             # subagents live at <project>/<session>/subagents/<agent>.jsonl
@@ -98,15 +125,24 @@ class ClaudeCodeIngestor(BaseIngestor):
             project = _decode_project_path(path.parts[-2]) if len(path.parts) >= 2 else ""
         session_id = path.stem  # filename without .jsonl
 
+        messages: list[ChatMessage] = []
+        end_offset = offset
         try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    line = line.strip()
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                while True:
+                    raw_line = fh.readline()
+                    if not raw_line or not raw_line.endswith(b"\n"):
+                        break
+                    end_offset = fh.tell()
+                    line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
                     try:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
                         continue
 
                     msg_type = obj.get("type")
@@ -134,24 +170,25 @@ class ClaudeCodeIngestor(BaseIngestor):
                         meta["agent_type"] = agent_type
                         meta["parent_session_id"] = parent_session_id
                     if msg_type == "assistant":
-                        msg_obj = obj.get("message", {})
-                        meta["model"] = msg_obj.get("model", "")
+                        meta["model"] = message.get("model", "")
 
-                    msg_id = ChatMessage.make_id(
-                        self.source_name, session_id, role, text, timestamp
-                    )
-                    yield ChatMessage(
-                        id=msg_id,
-                        source=self.source_name,
-                        session_id=session_id,
-                        project=project,
-                        role=role,
-                        content=text,
-                        timestamp=timestamp,
-                        metadata=meta,
+                    messages.append(
+                        ChatMessage(
+                            id=ChatMessage.make_id(
+                                self.source_name, session_id, role, text, timestamp
+                            ),
+                            source=self.source_name,
+                            session_id=session_id,
+                            project=project,
+                            role=role,
+                            content=text,
+                            timestamp=timestamp,
+                            metadata=meta,
+                        )
                     )
         except OSError:
-            return
+            return messages, end_offset
+        return messages, end_offset
 
 
 def _decode_project_path(encoded: str) -> str:

@@ -170,3 +170,15 @@ def delete(source, before, hard, db, yes):
             )
     except DatabaseLockedError as exc:
         raise click.ClickException(str(exc)) from exc
+
+    _reset_ingest_state()
+
+
+def _reset_ingest_state() -> None:
+    """Forget per-file ingest progress so deleted messages are re-ingested on demand."""
+    from memory_bank.ingest_state import IngestState
+
+    state = IngestState()
+    state.load()
+    state.clear()
+    state.save()
