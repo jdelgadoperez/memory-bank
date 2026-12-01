@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, TypeGuard
 
 from .db import EMBEDDING_MODEL
 
@@ -16,6 +16,15 @@ class FileEntry(TypedDict):
     mtime: float
     size: int
     offset: int
+
+
+def _is_valid_entry(entry: object) -> TypeGuard[FileEntry]:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("mtime"), int | float)
+        and isinstance(entry.get("size"), int)
+        and isinstance(entry.get("offset"), int)
+    )
 
 
 class IngestState:
@@ -43,7 +52,11 @@ class IngestState:
             self._files = {}
             return
         files = raw.get("files", {})
-        self._files = files if isinstance(files, dict) else {}
+        if not isinstance(files, dict):
+            return
+        self._files = {
+            path: entry for path, entry in files.items() if _is_valid_entry(entry)
+        }
 
     def save(self) -> None:
         payload = {

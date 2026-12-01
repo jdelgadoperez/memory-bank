@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from click.testing import CliRunner
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, PointStruct, VectorParams
 
+from memory_bank.cli import cli
+from memory_bank.db import COLLECTION, EMBEDDING_MODEL, VECTOR_SIZE
 from memory_bank.ingest_state import STATE_VERSION, IngestState
 from memory_bank.ingestors.claude_code import ClaudeCodeIngestor
-from memory_bank.schema import ChatMessage
+from memory_bank.router import IngestRouter
+from memory_bank.schema import ChatMessage, IngestResult
 
 NEURAL_SOURCE = "neural:test-model"
 
@@ -250,30 +258,26 @@ def test_parse_file_handles_multibyte_offsets(tmp_path: Path) -> None:
     assert [m.content for m in messages] == ["after"]
 
 
-class FakeDatabase:
-    def __init__(self, embed_source: str) -> None:
+class FakeRouter(IngestRouter):
+    def __init__(self, embed_source: str | None = NEURAL_SOURCE) -> None:
         self._embed_source = embed_source
-        self.mode = "embedded"
-        self._url = None
-        self.path = Path("/fake/db")
-
-
-class FakeRouter:
-    def __init__(self, embed_source: str = NEURAL_SOURCE) -> None:
-        self._db = FakeDatabase(embed_source)
         self.upserted: list[ChatMessage] = []
 
     def upsert(self, messages: list[ChatMessage]) -> tuple[int, int]:
         self.upserted.extend(messages)
         return len(messages), 0
 
-    def close(self) -> None:
-        pass
+    def store_identity(self) -> str:
+        return "embedded:/fake/db"
+
+    def embed_source(self) -> str | None:
+        return self._embed_source
 
 
-def run_incremental(claude_dir: Path, router: FakeRouter, full: bool = False):
+def run_incremental(
+    claude_dir: Path, router: IngestRouter, full: bool = False
+) -> IngestResult:
     from memory_bank.cli import _run_incremental_ingest
-    from memory_bank.schema import IngestResult
 
     ingestor = ClaudeCodeIngestor(claude_dir=claude_dir)
     return _run_incremental_ingest(
@@ -337,17 +341,121 @@ def test_hash_embedded_files_are_retried_next_run(claude_dir: Path) -> None:
     assert len(router.upserted) == 1
 
 
-def test_files_without_http_confirmation_are_not_committed(claude_dir: Path) -> None:
+def test_router_without_embed_confirmation_does_not_commit(claude_dir: Path) -> None:
     session_file = claude_dir / "-proj" / "s1.jsonl"
     session_file.write_text(make_line("user", "one", "t1"))
-
-    class HttpLikeRouter(FakeRouter):
-        def __init__(self) -> None:
-            super().__init__()
-            del self._db
-
-    run_incremental(claude_dir, HttpLikeRouter())
+    run_incremental(claude_dir, FakeRouter(embed_source=None))
 
     router = FakeRouter()
     run_incremental(claude_dir, router)
+
     assert len(router.upserted) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [{}, {"mtime": 1.0, "size": 1}, {"mtime": "x", "size": 1, "offset": 1}, "oops", None],
+)
+def test_corrupt_file_entries_are_dropped_on_load(tmp_path: Path, bad_entry: object) -> None:
+    session_file = tmp_path / "a.jsonl"
+    session_file.write_text(make_line("user", "one", "t1"))
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps({
+            "version": STATE_VERSION,
+            "embed_model": EMBEDDING_MODEL,
+            "files": {str(session_file): bad_entry},
+        })
+    )
+
+    should_process, offset = reload_state(state_file).needs_ingest(session_file)
+
+    assert should_process
+    assert offset == 0
+
+
+def test_embed_model_mismatch_clears_files(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    session_file = tmp_path / "a.jsonl"
+    session_file.write_text(make_line("user", "one", "t1"))
+    stat = session_file.stat()
+    state_file.write_text(
+        json.dumps({
+            "version": STATE_VERSION,
+            "embed_model": EMBEDDING_MODEL + "-other",
+            "files": {
+                str(session_file): {"mtime": stat.st_mtime, "size": stat.st_size, "offset": stat.st_size}
+            },
+        })
+    )
+
+    assert reload_state(state_file)._files == {}
+
+
+def test_matching_embed_model_keeps_files(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    state = IngestState(state_path)
+    session_file = tmp_path / "a.jsonl"
+    session_file.write_text(make_line("user", "one", "t1"))
+    commit_current(state, session_file)
+    state.save()
+
+    assert str(session_file) in reload_state(state_path)._files
+
+
+def seed_committed_state(tmp_path: Path) -> Path:
+    state = IngestState()
+    session_file = tmp_path / "a.jsonl"
+    session_file.write_text(make_line("user", "one", "t1"))
+    commit_current(state, session_file)
+    state.save()
+    return session_file
+
+
+def test_delete_command_clears_state(tmp_path: Path) -> None:
+    session_file = seed_committed_state(tmp_path)
+    with patch("memory_bank.db.MemoryDB") as database_class:
+        database_class.return_value.delete_by_source.return_value = 0
+        result = CliRunner().invoke(cli, ["delete", "claude-code", "--yes", "--db", str(tmp_path / "db")])
+
+    assert result.exit_code == 0, result.output
+    reloaded = IngestState()
+    reloaded.load()
+    assert reloaded.needs_ingest(session_file)[0]
+
+
+def test_migrate_command_clears_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("QDRANT_URL", raising=False)
+    session_file = seed_committed_state(tmp_path)
+    embedded_path = tmp_path / "qdrant"
+    client = QdrantClient(path=str(embedded_path))
+    client.create_collection(
+        COLLECTION, vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE)
+    )
+    client.upsert(
+        COLLECTION,
+        points=[PointStruct(id=str(uuid.uuid4()), vector=[0.1] * VECTOR_SIZE, payload={"source": "claude-code"})],
+    )
+    client.close()
+    fake_server = tmp_path / "server"
+
+    with patch(
+        "memory_bank.commands.migrate._open_server",
+        side_effect=lambda *args, **kwargs: QdrantClient(path=str(fake_server)),
+    ):
+        result = CliRunner().invoke(cli, ["migrate", "--to", "server", "--db", str(embedded_path)])
+
+    assert result.exit_code == 0, result.output
+    reloaded = IngestState()
+    reloaded.load()
+    assert reloaded.needs_ingest(session_file)[0]
+
+
+def test_full_option_is_passed_to_run_ingest(tmp_path: Path) -> None:
+    with patch("memory_bank.commands.ingest._run_ingest") as run_ingest:
+        default_result = CliRunner().invoke(cli, ["ingest", "claude-code", "-p", str(tmp_path)])
+        full_result = CliRunner().invoke(cli, ["ingest", "claude-code", "-p", str(tmp_path), "--full"])
+
+    assert default_result.exit_code == 0 and full_result.exit_code == 0
+    assert run_ingest.call_args_list[0].kwargs["full"] is False
+    assert run_ingest.call_args_list[1].kwargs["full"] is True

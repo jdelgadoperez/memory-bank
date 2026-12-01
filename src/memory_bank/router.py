@@ -18,6 +18,14 @@ class IngestRouter:
     def close(self) -> None:
         pass
 
+    def store_identity(self) -> str:
+        """Identify the backing store; empty when it cannot be determined."""
+        return ""
+
+    def embed_source(self) -> str | None:
+        """Provenance of the latest embedding, or None when this router cannot confirm it."""
+        return None
+
 
 class DirectRouter(IngestRouter):
     """Upserts directly to the local Qdrant DB."""
@@ -29,6 +37,12 @@ class DirectRouter(IngestRouter):
 
     def upsert(self, messages: list[ChatMessage]) -> tuple[int, int]:
         return self._db.upsert(messages)
+
+    def store_identity(self) -> str:
+        return f"{self._db.mode}:{self._db._url or self._db.path}"
+
+    def embed_source(self) -> str | None:
+        return self._db._embed_source
 
 
 class HttpRouter(IngestRouter):

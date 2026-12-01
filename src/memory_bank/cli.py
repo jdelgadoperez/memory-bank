@@ -91,7 +91,11 @@ click.rich_click.OPTION_GROUPS = {
 # ---------------------------------------------------------------------------
 
 if TYPE_CHECKING:
-    from .schema import IngestResult
+    from rich.progress import TaskID
+
+    from .ingestors.claude_code import ClaudeCodeIngestor
+    from .router import IngestRouter
+    from .schema import ChatMessage, IngestResult
 
 console = Console()
 BATCH_SIZE = 256
@@ -309,17 +313,9 @@ def _run_ingest_body(
     return result
 
 
-def _router_identity(router) -> str:
-    """Identify the backing store so state is invalidated when it changes."""
-    database = getattr(router, "_db", None)
-    if database is None:
-        return ""
-    return f"{database.mode}:{database._url or database.path}"
-
-
 def _run_incremental_ingest(
-    ingestor,
-    router,
+    ingestor: ClaudeCodeIngestor,
+    router: IngestRouter,
     result: IngestResult,
     full: bool = False,
 ) -> IngestResult:
@@ -333,7 +329,7 @@ def _run_incremental_ingest(
     source = ingestor.source_name
     state = IngestState()
     state.load()
-    identity = _router_identity(router)
+    identity = router.store_identity()
     if identity:
         state.set_db_identity(identity)
 
@@ -351,20 +347,19 @@ def _run_incremental_ingest(
 
     # Only a direct DB tells us how vectors were embedded; via the UI server we
     # cannot confirm that, so progress is not recorded.
-    can_commit = hasattr(router, "_db")
+    can_commit = router.embed_source() is not None
     pending_commits: list[tuple[FilePath, float, int, int]] = []
     files_since_save = 0
-    batch: list = []
+    batch: list[ChatMessage] = []
 
-    def flush(progress, task) -> None:
+    def flush(progress: Progress, task: TaskID) -> None:
         nonlocal batch, pending_commits, files_since_save
         used_hash_embeddings = False
         for start in range(0, len(batch), BATCH_SIZE):
             inserted, skipped = router.upsert(batch[start : start + BATCH_SIZE])
             result.inserted += inserted
             result.skipped += skipped
-            embed_source = getattr(getattr(router, "_db", None), "_embed_source", "")
-            if embed_source.startswith(HASH_EMBED_SOURCE_PREFIX):
+            if (router.embed_source() or "").startswith(HASH_EMBED_SOURCE_PREFIX):
                 used_hash_embeddings = True
         batch = []
         progress.update(task, ins=result.inserted, skp=result.skipped)
