@@ -9,12 +9,14 @@ import rich_click as click
 
 from memory_bank.cli import CONTEXT_SETTINGS, cli, console
 from memory_bank.db import MemoryDB, parse_time_expr
+from memory_bank.filelock import IngestLockError, acquire_ingest_lock
 from memory_bank.schema import ChatMessage
 
 DISTILL_MODEL = "claude-haiku-3-5-20241022"
 DISTILL_MAX_TOKENS = 400
 TRANSCRIPT_MAX_CHARS = 8_000
 SUMMARY_ROLE = "summary"
+LOCK_TIMEOUT_SECONDS = 10
 
 _SYSTEM_PROMPT = (
     "You are a precise technical summarizer for coding session transcripts. "
@@ -164,6 +166,37 @@ def distill(
             "ANTHROPIC_API_KEY is not set. Export it before running distill."
         )
 
+    try:
+        with acquire_ingest_lock(timeout_seconds=LOCK_TIMEOUT_SECONDS):
+            _run_distill(
+                api_key=api_key,
+                since=since,
+                before=before,
+                replace_raw=replace_raw,
+                hard=hard,
+                limit=limit,
+                min_messages=min_messages,
+                dry_run=dry_run,
+                db_path=db_path,
+            )
+    except IngestLockError:
+        console.print(
+            f"[yellow]Another ingest is running (waited {LOCK_TIMEOUT_SECONDS}s). "
+            "Distill skipped — re-run when it finishes.[/yellow]"
+        )
+
+
+def _run_distill(
+    api_key: str,
+    since: str | None,
+    before: str | None,
+    replace_raw: bool,
+    hard: bool,
+    limit: int | None,
+    min_messages: int | None,
+    dry_run: bool,
+    db_path: str | None,
+) -> None:
     # --since defaults to 3h, but that would exclude everything --before targets.
     # Only apply the default when the user gave neither bound.
     if since is None:

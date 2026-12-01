@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.metadata
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import rich_click as click
 from rich.console import Console
@@ -89,6 +90,9 @@ click.rich_click.OPTION_GROUPS = {
 
 # ---------------------------------------------------------------------------
 
+if TYPE_CHECKING:
+    from .schema import IngestResult
+
 console = Console()
 BATCH_SIZE = 256
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
@@ -169,13 +173,41 @@ def _drain_pending_markers(db_path: Path | None = None) -> None:
             marker.unlink(missing_ok=True)
             continue
         console.print(f"[dim]Draining pending ingest for {source}…[/dim]")
-        # Run ingest with drain=False to prevent recursion
-        _run_ingest(factory(), db_path=db_path, _drain=False)
+        # Call the unlocked body: the caller already holds the ingest lock
+        _run_ingest_body(factory(), db_path=db_path)
         # Only remove marker after successful ingest
         marker.unlink(missing_ok=True)
 
 
-def _run_ingest(ingestor, db_path: Path | None = None, _drain: bool = True):
+def _run_ingest(
+    ingestor,
+    db_path: Path | None = None,
+    _drain: bool = True,
+    full: bool = False,
+) -> IngestResult:
+    from .filelock import IngestLockError, acquire_ingest_lock
+    from .schema import IngestResult
+
+    try:
+        with acquire_ingest_lock():
+            result = _run_ingest_body(ingestor, db_path=db_path, full=full)
+            if _drain:
+                _drain_pending_markers(db_path=db_path)
+    except IngestLockError:
+        _write_pending_marker(ingestor.source_name)
+        console.print(
+            f"[yellow]Another ingest is running. Ingest for {ingestor.source_name} "
+            "queued — will run on next invocation.[/yellow]"
+        )
+        return IngestResult(source=ingestor.source_name)
+    return result
+
+
+def _run_ingest_body(
+    ingestor,
+    db_path: Path | None = None,
+    full: bool = False,
+) -> IngestResult:
     from .db import DatabaseLockedError
     from .router import resolve_router
     from .schema import IngestResult
@@ -269,9 +301,6 @@ def _run_ingest(ingestor, db_path: Path | None = None, _drain: bool = True):
         f"[cyan]{result.inserted}[/cyan] inserted, "
         f"[dim]{result.skipped} duplicates skipped[/dim]"
     )
-
-    if _drain:
-        _drain_pending_markers(db_path=db_path)
 
     return result
 
