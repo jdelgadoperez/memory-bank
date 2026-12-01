@@ -94,7 +94,7 @@ if TYPE_CHECKING:
     from rich.progress import TaskID
 
     from .ingestors.claude_code import ClaudeCodeIngestor
-    from .router import IngestRouter
+    from .router import IngestRouter, LazyRouter
     from .schema import ChatMessage, IngestResult
 
 console = Console()
@@ -213,8 +213,7 @@ def _run_ingest_body(
     db_path: Path | None = None,
     full: bool = False,
 ) -> IngestResult:
-    from .db import DatabaseLockedError
-    from .router import resolve_router
+    from .router import LazyRouter
     from .schema import IngestResult
 
     source = ingestor.source_name
@@ -226,34 +225,55 @@ def _run_ingest_body(
             console.print(f"[bold red]Error:[/bold red] {e}")
         return result
 
-    router = resolve_router(db_path=db_path)
-
-    # Purge soft-deleted records older than 90 days
-    try:
-        if hasattr(router, "_db"):
-            purged = router._db.purge_expired(days=90)
-            if purged:
-                console.print(f"[dim]Purged {purged} expired soft-deleted records.[/dim]")
-    except Exception:
-        pass  # purge failure never blocks ingest
-
-    if type(router).__name__ == "HttpRouter":
-        route_label = "via UI server"
-    elif getattr(getattr(router, "_db", None), "_url", None):
-        route_label = "server (Docker)"
-    else:
-        route_label = "embedded"
-    console.print(f"[dim]Ingest mode: {route_label}[/dim]")
-
-    from .categorizer import categorize
-
     console.print(
         f"[dim]Scanning [cyan]{source}[/cyan] — "
         "first run downloads the embedding model (~25 MB)[/dim]"
     )
 
-    if hasattr(ingestor, "iter_files"):
-        return _run_incremental_ingest(ingestor, router, result, full=full)
+    router = LazyRouter(db_path=db_path)
+    try:
+        if hasattr(ingestor, "iter_files"):
+            result = _run_incremental_ingest(ingestor, router, result, full=full)
+        else:
+            result = _run_message_ingest(ingestor, router, result)
+        _report_route_and_purge(router)
+    finally:
+        router.close()
+    return result
+
+
+def _report_route_and_purge(router: LazyRouter) -> None:
+    """Report the route taken and purge expired records, only if the DB was opened."""
+    inner = router.resolved
+    if inner is None:
+        return
+    if type(inner).__name__ == "HttpRouter":
+        route_label = "via UI server"
+    elif getattr(getattr(inner, "_db", None), "_url", None):
+        route_label = "server (Docker)"
+    else:
+        route_label = "embedded"
+    console.print(f"[dim]Ingest mode: {route_label}[/dim]")
+
+    # Purge soft-deleted records older than 90 days
+    try:
+        if hasattr(inner, "_db"):
+            purged = inner._db.purge_expired(days=90)
+            if purged:
+                console.print(f"[dim]Purged {purged} expired soft-deleted records.[/dim]")
+    except Exception:
+        pass  # purge failure never blocks ingest
+
+
+def _run_message_ingest(
+    ingestor,
+    router: IngestRouter,
+    result: IngestResult,
+) -> IngestResult:
+    from .categorizer import categorize
+    from .db import DatabaseLockedError
+
+    source = ingestor.source_name
 
     try:
         with Progress(
@@ -301,8 +321,6 @@ def _run_ingest_body(
         )
         return result
 
-    router.close()
-
     console.print(
         f"[bold green]✓[/bold green] [cyan]{source}[/cyan]: "
         f"found [bold]{result.total_found}[/bold] messages, "
@@ -329,9 +347,6 @@ def _run_incremental_ingest(
     source = ingestor.source_name
     state = IngestState()
     state.load()
-    identity = router.store_identity()
-    if identity:
-        state.set_db_identity(identity)
 
     files_to_process: list[tuple[FilePath, int, bool, str, str]] = []
     for path, is_subagent, agent_type, parent_session_id in ingestor.iter_files():
@@ -342,18 +357,16 @@ def _run_incremental_ingest(
     if not files_to_process:
         console.print("[dim]0 files changed, nothing to ingest[/dim]")
         state.save()
-        router.close()
         return result
 
-    # Only a direct DB tells us how vectors were embedded; via the UI server we
-    # cannot confirm that, so progress is not recorded.
-    can_commit = router.embed_source() is not None
     pending_commits: list[tuple[FilePath, float, int, int]] = []
     files_since_save = 0
     batch: list[ChatMessage] = []
 
+    identity_recorded = False
+
     def flush(progress: Progress, task: TaskID) -> None:
-        nonlocal batch, pending_commits, files_since_save
+        nonlocal batch, pending_commits, files_since_save, identity_recorded
         used_hash_embeddings = False
         for start in range(0, len(batch), BATCH_SIZE):
             inserted, skipped = router.upsert(batch[start : start + BATCH_SIZE])
@@ -363,7 +376,15 @@ def _run_incremental_ingest(
                 used_hash_embeddings = True
         batch = []
         progress.update(task, ins=result.inserted, skp=result.skipped)
-        if can_commit:
+        if not identity_recorded:
+            # Resolved lazily: the DB is only opened once there is something to write.
+            identity = router.store_identity()
+            if identity:
+                state.set_db_identity(identity)
+            identity_recorded = True
+        # Only a direct DB tells us how vectors were embedded; via the UI server we
+        # cannot confirm that, so progress is not recorded.
+        if router.embed_source() is not None:
             embed_source = HASH_EMBED_SOURCE_PREFIX if used_hash_embeddings else "committed"
             for path, mtime, size, end_offset in pending_commits:
                 state.commit_file(path, mtime, size, end_offset, embed_source)
@@ -423,8 +444,6 @@ def _run_incremental_ingest(
         return result
     finally:
         state.save()
-
-    router.close()
 
     console.print(
         f"[bold green]✓[/bold green] [cyan]{source}[/cyan]: "

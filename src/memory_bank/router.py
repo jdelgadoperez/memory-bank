@@ -74,6 +74,48 @@ class HttpRouter(IngestRouter):
             ) from exc
 
 
+class LazyRouter(IngestRouter):
+    """Defers resolve_router() until the router is first needed, so no-op runs skip Qdrant."""
+
+    def __init__(self, db_path: Path | None = None):
+        self._db_path = db_path
+        self._inner: IngestRouter | None = None
+
+    @property
+    def resolved(self) -> IngestRouter | None:
+        """The underlying router, or None if nothing has needed it yet."""
+        return self._inner
+
+    def _resolve(self) -> IngestRouter:
+        if self._inner is None:
+            self._inner = resolve_router(db_path=self._db_path)
+        return self._inner
+
+    @property
+    def db_identity(self) -> str:
+        """Identify the target DB for state file keying."""
+        inner = self._resolve()
+        identity = inner.store_identity()
+        if identity:
+            return identity
+        if isinstance(inner, HttpRouter):
+            return "http:ui-server"
+        return ""
+
+    def upsert(self, messages: list[ChatMessage]) -> tuple[int, int]:
+        return self._resolve().upsert(messages)
+
+    def store_identity(self) -> str:
+        return self._resolve().store_identity()
+
+    def embed_source(self) -> str | None:
+        return self._resolve().embed_source()
+
+    def close(self) -> None:
+        if self._inner is not None:
+            self._inner.close()
+
+
 def resolve_router(db_path: Path | None = None) -> IngestRouter:
     """Return the appropriate router for ingest upserts.
 
