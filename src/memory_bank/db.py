@@ -232,11 +232,13 @@ def check_ingest_preflight(db_path: Path | None, state: IngestState) -> None:
         return
 
     count = state.get_point_count()
-    if count == 0:
+    if count < LARGE_COLLECTION_THRESHOLD:
+        # The state count can drift low (it only tracks inserts since it was
+        # last seeded), so verify against the store before trusting it.
         embedded_count = _embedded_point_count(db_path or get_db_path())
         if embedded_count is None:
             return
-        count = embedded_count
+        count = max(count, embedded_count)
 
     if count > LARGE_COLLECTION_THRESHOLD:
         raise EmbeddedTooLargeError(count, LARGE_COLLECTION_THRESHOLD)
